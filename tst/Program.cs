@@ -10,6 +10,7 @@ Console.WriteLine("Starting...");
 // dotnet run --configuration Release
 
 
+RegressionTest.run();
 new BPlusTreeCorrectnessTest().run();
 new ConcurrencyTest().run();
 new PerfTest().run();

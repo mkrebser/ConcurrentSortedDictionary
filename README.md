@@ -15,6 +15,8 @@ ConcurrentSortedDictionary<Key, Value> implementation in (c#, .NET).
   - Readers and writers can always access *different* tree nodes concurrently.
   - Nodes in the tree have 'k' children determined by constructor arguments.
 
+For a standalone build, include only `ConcurrentSortedDictionary.cs`. For tests, compile all sources with `DEBUG`. Define `ConcurrentSortedDictionary_DEBUG` as well to enable extra latch assertions and the sibling lock stress test.
+
 ## Properties
 ### `long Count { get; }`
  - Number of items in the dictionary
@@ -24,6 +26,8 @@ ConcurrentSortedDictionary<Key, Value> implementation in (c#, .NET).
 - Check if the Dictionary is empty.
 
 ## Methods
+### `void Clear()` and `bool Clear(int timeoutMs)`
+- Replaces the tree with an empty tree. The timed overload returns false if the root lock cannot be acquired in time. Operations already in progress can finish on the old tree.
 ### `bool TryAdd(K key, V value)`
 ```
 if (!myDict.TryAdd("key1", 345)) {
@@ -125,7 +129,7 @@ foreach (KeyValuePair<string, int> pair in myDict.EndingWith(40)) {
    because it maintains a read-lock while iterating. Failing to dispose of the enumerator may cause deadlocks!
    - It is generally not recommended to use the enumerators in nested LINQ statements. While this can be done safely, it is easy to deadlock because- again, readlocks are held until the iterator finishes. Lazy execution of LINQ functions can make it difficult to understand when locks are being held.
 ### `IEnumerator<KeyValuePair<Key, Value>> GetEnumerator(int timeoutMs)`
-- throws a `System.TimeoutException` if the timeout is reached for any individual node in the tree.
+- throws a `System.TimeoutException` if the timeout is reached while fetching the next item, including retries on busy neighboring leaves.
 ### `Value this[Key key] { get; set; }`
 ```
 myDict["key1"] = 123;

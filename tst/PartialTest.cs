@@ -1,7 +1,6 @@
 
 #if DEBUG
 
-#define ConcurrentSortedDictionary_DEBUG
 #nullable disable
 
 namespace System.Collections.Concurrent.Extended;
@@ -9,6 +8,8 @@ namespace System.Collections.Concurrent.Extended;
 // Not using any mocking libraries, want to keep this solution 0 dependencies, so just creating partial class tests & compiling them out
 
 public partial class ConcurrentSortedDictionary<Key, Value> where Key: IComparable<Key> {
+
+    internal ReaderWriterLockSlim RootLockForTest => _rootLock;
 
     public static void LockTest(int ms = 60000) {
         ConcurrentKTreeNode<Key, Value>.LockTest(ms);
@@ -27,6 +28,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> where Key: IComparab
             ref prev, ref setPrev, ref prevNode, ref nextNode);
         Test.Assert(keySet.Count == actualItemCount); // assert global uniqueness
         Test.Assert(numItems == actualItemCount);
+        Test.Assert(Depth == minLeafDepth + 1);
         Test.Assert(minLeafDepth == maxLeafDepth); // all leafs should be same depth
         Test.Assert(this._root.isLeaf || this._root.Count > 1); // can only have 1 child in leaf case
     }
