@@ -12,10 +12,12 @@ ConcurrentSortedDictionary<Key, Value> implementation in (c#, .NET).
   - Writers can write concurrently to the tree *on different nodes in the tree*
   - Writers cannot write concurrently to the *same node in the tree*
   - Readers have concurrent access with other readers- but not writers *on the same node in the tree*
-  - Readers and writers can always access *different* tree nodes concurrently.
-  - Nodes in the tree have 'k' children determined by constructor arguments.
+  - Splits and merges can temporarily block access to neighboring nodes or ancestors.
+  - The constructor parameter `k` sets the maximum node size. The default is 32. For read-heavy workloads, benchmark 64 and 128 with representative keys and values. Larger nodes can reduce tree height but increase copying and contention.
 
 For a standalone build, include only `ConcurrentSortedDictionary.cs`. For tests, compile all sources with `DEBUG`. Define `ConcurrentSortedDictionary_DEBUG` as well to enable extra latch assertions and the sibling lock stress test.
+
+The debug runner includes short concurrent histories checked against a sequential `SortedDictionary` model. It checks return values, final contents and the ordering of operations that did not overlap. Iterators are separate because they do not provide a snapshot.
 
 ## Properties
 ### `long Count { get; }`
@@ -139,7 +141,7 @@ Console.WriteLine(myDict["key1"]);
 ### Timeout
  - A timeout of '0' will immediately return timeout result without making the calling thread wait
  - A timeout of '-1' will make the calling thread wait forever to acquire locks
- - A timeout > 0 will make the calling wait for the specified milliseconds before timeout occurs
+ - A positive timeout gives lock acquisitions a shared budget in milliseconds, including retries, sibling locks and leaf link updates. A timed-out write leaves the dictionary unchanged. The budget does not bound user comparisons or CPU time spent completing a mutation.
  - Methods that don't allow specifying a timeout will automatically use '-1'
 
 ### Limitations

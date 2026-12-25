@@ -301,8 +301,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         // Optmistic latching
         var rwLatch = new Latch<Key, Value>(accessType, this._rootLock, assumeLeafIsSafe: true);
         var rwLockBuffer = new LockBuffer2<Key, Value>();
-        long startTime = Environment.TickCount64;
-        var searchOptions = new SearchOptions(timeoutMs, startTime: startTime);
+        var searchOptions = new SearchOptions(timeoutMs);
         // Perform a query to recurse to the deepest node, latching downwards optimistically
         var getResult = ConcurrentKTreeNode<Key, Value>.TryGetValue(in key, out currentValue,
             ref info, ref rwLatch, ref rwLockBuffer, this, searchOptions);
@@ -331,11 +330,11 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
                 if (rwLatch.isInsertAccess) {
                     checkDepthLimit(info.depth, ref rwLatch, ref rwLockBuffer);
-                    return writeInsertion(in key, in value, in info, in getResult, in overwrite, out retrievedValue,
+                    return writeInsertion(in searchOptions, in key, in value, in info, in getResult, in overwrite, out retrievedValue,
                         exitOnTest, ref rwLockBuffer, ref rwLatch);
                 } else {
                     retrievedValue = default(Value);
-                    return writeDeletion(in key, in info, in getResult, exitOnTest, ref rwLockBuffer, ref rwLatch);
+                    return writeDeletion(in searchOptions, in info, in getResult, exitOnTest, ref rwLockBuffer, ref rwLatch);
                 }
             } else {
                 rwLatch.ExitLatchChain(ref rwLockBuffer);
@@ -373,11 +372,11 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
             if (writeLatch.isInsertAccess) {
                 checkDepthLimit(info.depth, ref writeLatch, ref writeLockBuffer);
-                return writeInsertion(in key, in value, in info, in getResult, in overwrite, out retrievedValue,
+                return writeInsertion(in searchOptions, in key, in value, in info, in getResult, in overwrite, out retrievedValue,
                     false, ref writeLockBuffer, ref writeLatch);
             } else {
                 retrievedValue = default(Value);
-                return writeDeletion(in key, in info, in getResult, false, ref writeLockBuffer, ref writeLatch);
+                return writeDeletion(in searchOptions, in info, in getResult, false, ref writeLockBuffer, ref writeLatch);
             }
         } finally {
             #if ConcurrentSortedDictionary_DEBUG
@@ -388,7 +387,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
     }
 
     private ConcurrentTreeResult_Extended writeInsertion<LockBuffer>(
-        in Key key,
+        in SearchOptions options, in Key key,
         in Value value,
         in SearchResultInfo<Key, Value> info,
         in ConcurrentTreeResult_Extended getResult,
@@ -422,13 +421,16 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
             return ConcurrentTreeResult_Extended.alreadyExists;
         }
-        info.node.sync_InsertAtThisNode(info.insertionIndex, in key, in value, info.counter, this, ref lockBuffer, ref latch);
+        if (!info.node.sync_InsertAtThisNode(info.insertionIndex, in key, in value, info.counter, this, ref lockBuffer, ref latch, options)) {
+            retrievedValue = default;
+            return ConcurrentTreeResult_Extended.timedOut;
+        }
         retrievedValue = value;
         return ConcurrentTreeResult_Extended.success;
     }
 
     private ConcurrentTreeResult_Extended writeDeletion<LockBuffer>(
-        in Key key,
+        in SearchOptions options,
         in SearchResultInfo<Key, Value> info,
         in ConcurrentTreeResult_Extended getResult,
         in bool exitOnTest, // if exitOnTest is true, then this function should never perform a write
@@ -443,8 +445,8 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             #endif
             return ConcurrentTreeResult_Extended.notFound;
         }
-        info.node.sync_DeleteAtThisNode(info.index, info.counter, this, ref lockBuffer, ref latch);
-        return ConcurrentTreeResult_Extended.success;
+        return info.node.sync_DeleteAtThisNode(info.index, info.counter, this, ref lockBuffer, ref latch, options)
+            ? ConcurrentTreeResult_Extended.success : ConcurrentTreeResult_Extended.timedOut;
     }
 
     /// <summary>
@@ -764,14 +766,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         /// Depth where search stopped
         /// </summary>
         public int depth;
-        /// <summary>
-        /// Next key of next node
-        /// </summary>
-        public K nextSubTreeKey;
-        /// <summary>
-        /// Is there a subtree after this one?
-        /// </summary>
-        public bool hasNextSubTree;
+
     }
 
     private enum SearchType {
@@ -788,8 +783,9 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         public SearchType type;
         public SearchOptions(in int timeoutMs = -1, in int maxDepth = kDefaultMaxDepth, in SearchType type = SearchType.search, in long startTime = -1) {
             this.timeoutMs = timeoutMs; this.maxDepth = maxDepth; this.type = type;
-            this.startTime = startTime < 0 ? Environment.TickCount64 : startTime;
+            this.startTime = timeoutMs <= 0 ? 0 : startTime < 0 ? Environment.TickCount64 : startTime;
         }
+        public int RemainingMs => getRemainingMs(startTime, timeoutMs);
         public void assertValid(bool isReadAccess) {
             if (this.maxDepth != kDefaultMaxDepth && !isReadAccess)
                 throw new ArgumentException("Can only set maxDepth for read access");
@@ -841,6 +837,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         public void push(in ConcurrentKTreeNode<K, V> node);
         public ConcurrentKTreeNode<K, V> pop();
         public ConcurrentKTreeNode<K, V> peekParent();
+        public ConcurrentKTreeNode<K, V> ancestor(int levels);
     }
 
     private struct LockBuffer2<K, V> : ILockBuffer<K, V> where K: IComparable<K> {
@@ -852,6 +849,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             if (!ReferenceEquals(null, r1)) return r0;
             return null;
         }
+        public ConcurrentKTreeNode<K, V> ancestor(int levels) => levels == 1 ? peekParent() : null;
         public void push(in ConcurrentKTreeNode<K, V> node) {
             if (ReferenceEquals(null, r0)) r0 = node;
             else if (ReferenceEquals(null, r1)) r1 = node;
@@ -890,6 +888,8 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
                 return null;
             return get(this.Count - 2);
         }
+        public ConcurrentKTreeNode<K, V> ancestor(int levels) =>
+            Count > levels ? get(Count - levels - 1) : null;
         public int Count { get; private set; }
         public void push(in ConcurrentKTreeNode<K, V> node) {
             if (this.Count >= 32)
@@ -1114,6 +1114,10 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         private NodeData<K, V>[] _values;
         private NodeData<K, ConcurrentKTreeNode<K, V>>[] _children;
         private volatile int _count;
+        // Only the exclusive writer uses this slot. Its latch keeps the path
+        // stable until the child split or merge has updated the parent.
+        private int writeChildIndex;
+        private int siblingIndex => writeChildIndex + 1 < Count ? writeChildIndex + 1 : writeChildIndex - 1;
         public ReaderWriterLockSlim _rwLock { get; private set; } // Each node has its own lock
 
         #if ConcurrentSortedDictionary_DEBUG
@@ -1147,22 +1151,27 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
         /// <summary>
         /// Perform insert starting at leaf and recurse up.
-        /// **WARNING**. This method assumes the calling thread has acquired all write locks needed
-        /// for this write.
+        /// The caller owns the write path. Reserve leaf links before inserting.
         /// </summary>
-        public void sync_InsertAtThisNode<LockBuffer>(
+        public bool sync_InsertAtThisNode<LockBuffer>(
             int index, in K key,
             in V value, TreeCounter counter,
             in ConcurrentSortedDictionary<K, V> tree,
             ref LockBuffer lockBuffer,
-            ref Latch<K, V> latch
+            ref Latch<K, V> latch, in SearchOptions options
         ) where LockBuffer: ILockBuffer<K, V> {
-            if (!this.isLeaf) {
-                throw new Exception("Can only insert at leaf node");
+            ConcurrentKTreeNode<K, V> split = null;
+            if (Count == k) {
+                split = new ConcurrentKTreeNode<K, V>(k, true);
+                if (!LeafSiblingNodes.TryLockLinks(this, split, options)) {
+                    latch.ExitLatchChain(ref lockBuffer);
+                    return false;
+                }
             }
             this.indexInsert(index, in key, in this._values, in value);
             Interlocked.Increment(ref counter.value);
-            trySplit(in tree, ref lockBuffer, ref latch);
+            trySplit(in tree, ref lockBuffer, ref latch, split);
+            return true;
         }
 
         /// <summary>
@@ -1205,14 +1214,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             return searchRangeIndex(in key, in array, out cmp);
         }
 
-        private int indexOfNode(in ConcurrentKTreeNode<K, V> node) {
-            // Splits and merges already modified the child. Never invoke user
-            // comparisons here: an exception would leave the mutation incomplete.
-            for (int i = 0; i < Count; i++) {
-                if (ReferenceEquals(_children[i].value, node)) return i;
-            }
-            throw new InvalidOperationException("Child missing from locked parent");
-        }
+
         /// <summary>
         /// Insert key-value at index. Shift array right after index.
         /// </summary>
@@ -1243,7 +1245,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         private static void trySplit<LockBuffer>(
             in ConcurrentSortedDictionary<K, V> tree,
             ref LockBuffer lockBuffer,
-            ref Latch<K, V> latch
+            ref Latch<K, V> latch, ConcurrentKTreeNode<K, V> split = null
         ) where LockBuffer: ILockBuffer<K, V> {
             /// <summary>
             /// copy right half of array from -> to and zero-initialize copied indices in 'from'
@@ -1256,22 +1258,15 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
                 int arrLength = from.k + 1;
                 int half = arrLength / 2;
                 if (from.isLeaf) {
-                    for (int i = half; i < arrLength; i++) {
-                        to._values[i - half] = from._values[i];
-                        from._values[i] = default(NodeData<K, V>); // 0 init
-                    }
+                    Array.Copy(from._values, half, to._values, 0, arrLength - half);
+                    Array.Clear(from._values, half, arrLength - half);
                     newNodeMinKey = to._values[0].key;
                 } else {
                     // set default key for new node
                     newNodeMinKey = from._children[half].key;
                     to._children[0] = new NodeData<K, ConcurrentKTreeNode<K, V>>(default(K), from._children[half].value);
-                    from._children[half] = default(NodeData<K, ConcurrentKTreeNode<K, V>>); // default
-                    // set the rest
-                    for (int i = half + 1; i < arrLength; i++) {
-                        to._children[i - half] = new NodeData<K, ConcurrentKTreeNode<K, V>>(
-                            from._children[i].key, from._children[i].value);
-                        from._children[i] = default(NodeData<K, ConcurrentKTreeNode<K, V>>); // 0 init
-                    }
+                    Array.Copy(from._children, half + 1, to._children, 1, arrLength - half - 1);
+                    Array.Clear(from._children, half, arrLength - half);
                 }
                 from.Count = half;
                 to.Count = arrLength - half;
@@ -1302,8 +1297,8 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
             bool isRoot = ReferenceEquals(null, parent);
 
-            // 1. Make empty new node with the same parent as this node
-            var newNode = new ConcurrentKTreeNode<K, V>(node.k, node.isLeaf);
+            // Leaf splits already reserved the new node and its links.
+            var newNode = split ?? new ConcurrentKTreeNode<K, V>(node.k, false);
 
             // 2. Copy k/2 largest from this node to the new node
             K newNodeMinKey;
@@ -1333,7 +1328,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
                 #endif
             // 3b. Otherwise, handle internal node parent
             } else {
-                var thisNodeIndex = parent.indexOfNode(node);
+                var thisNodeIndex = parent.writeChildIndex;
                 // Insert new node into the parent
                 parent.indexInsert(thisNodeIndex + 1, newNodeMinKey, in parent._children, in newNode);
 
@@ -1352,28 +1347,61 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             }
         }
 
-        /// <summary>
-        /// Perform deletion starting at this node and recurse up.
-        /// **WARNING**. This method assumes the calling thread has acquired all write locks needed
-        /// for this write.
-        /// </summary>
-        public void sync_DeleteAtThisNode<LockBuffer>(
-            int index, TreeCounter counter,
-            in ConcurrentSortedDictionary<K, V> tree,
-            ref LockBuffer lockBuffer,
-            ref Latch<K, V> latch
+        // A deletion can cascade through every retained ancestor. Reserve one
+        // adjacent sibling per underflow before changing any key or count.
+        // A sibling at minimum occupancy fits together with the underfull node.
+        // A larger sibling can lend an entry, ending the cascade.
+        public bool sync_DeleteAtThisNode<LockBuffer>(
+            int index, TreeCounter counter, in ConcurrentSortedDictionary<K, V> tree,
+            ref LockBuffer lockBuffer, ref Latch<K, V> latch, in SearchOptions options
         ) where LockBuffer: ILockBuffer<K, V> {
-            if (!this.isLeaf) {
-                throw new Exception("Can only delete at leaf node");
+            if (lockBuffer.peekParent() == null) {
+                commitDelete(index, counter, tree, ref lockBuffer, ref latch);
+                return true;
             }
-            this.deleteIndex(index, in this._values);
+            try {
+                return reserveSiblings(1, null, index, counter, tree, ref lockBuffer, ref latch, options);
+            } finally {
+                // The commit releases the path on success. Unwind it on timeout or exception too.
+                latch.ExitLatchChain(ref lockBuffer);
+            }
+        }
+
+        private bool reserveSiblings<LockBuffer>(
+            int level, ConcurrentKTreeNode<K, V> unlink, int index, TreeCounter counter,
+            in ConcurrentSortedDictionary<K, V> tree, ref LockBuffer lockBuffer,
+            ref Latch<K, V> latch, in SearchOptions options
+        ) where LockBuffer: ILockBuffer<K, V> {
+            var parent = lockBuffer.ancestor(level);
+            var sibling = parent._children[parent.siblingIndex].value;
+            if (!sibling._rwLock.TryEnterWriteLock(options.RemainingMs)) return false;
+            try {
+                if (!sibling.canSafelyDelete(false)) {
+                    if (level == 1) unlink = sibling;
+                    if (lockBuffer.ancestor(level + 1) != null) {
+                        return reserveSiblings(level + 1, unlink, index, counter, tree,
+                            ref lockBuffer, ref latch, options);
+                    }
+                }
+                // Acquire link mutexes last. Never wait for another node latch while holding them.
+                if (unlink != null && !LeafSiblingNodes.TryLockLinks(unlink, null, options)) return false;
+                commitDelete(index, counter, tree, ref lockBuffer, ref latch);
+                return true;
+            } finally {
+                sibling._rwLock.ExitWriteLock();
+            }
+        }
+
+        private void commitDelete<LockBuffer>(
+            int index, TreeCounter counter, in ConcurrentSortedDictionary<K, V> tree,
+            ref LockBuffer lockBuffer, ref Latch<K, V> latch
+        ) where LockBuffer: ILockBuffer<K, V> {
+            deleteIndex(index, _values);
             Interlocked.Decrement(ref counter.value);
             tryMerge(in tree, ref lockBuffer, ref latch);
         }
 
-        /// <summary>
-        /// This node will merge/adopt from siblings to maintain tree balane
-        /// </summary>
+
         private static void tryMerge<LockBuffer>(
             in ConcurrentSortedDictionary<K, V> tree,
             ref LockBuffer lockBuffer,
@@ -1394,24 +1422,15 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
                 // Perform Copy
                 if (left.isLeaf) {
-                    for (int i = right.Count - 1; i >= 0; i--) { // Shift rightArray right by left.Count
-                        right._values[i + left.Count] = right._values[i];
-                    }
-                    for (int i = 0; i < left.Count; i++) {
-                        right._values[i] = left._values[i];
-                        left._values[i] = default(NodeData<K, V>);
-                    }
+                    Array.Copy(right._values, 0, right._values, left.Count, right.Count);
+                    Array.Copy(left._values, right._values, left.Count);
+                    Array.Clear(left._values, 0, left.Count);
                 } else {
                     // Update right key to be non default in preparation for being (not in the front anymore)
                     right._children[0] = new NodeData<K, ConcurrentKTreeNode<K, V>>(rightAncestorKey, right._children[0].value);
-                    for (int i = right.Count - 1; i >= 0; i--) {
-                        right._children[i + left.Count] = right._children[i];
-                    }
-                    for (int i = 0; i < left.Count; i++) {
-                        right._children[i] = new NodeData<K, ConcurrentKTreeNode<K, V>>(
-                            left._children[i].key, left._children[i].value);
-                        left._children[i] = default(NodeData<K, ConcurrentKTreeNode<K, V>>); // clear
-                    }
+                    Array.Copy(right._children, 0, right._children, left.Count, right.Count);
+                    Array.Copy(left._children, right._children, left.Count);
+                    Array.Clear(left._children, 0, left.Count);
                 }
                 // Update Counts
                 right.Count += left.Count;
@@ -1435,18 +1454,13 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
 
                 // Perform copy
                 if (right.isLeaf) {
-                    for (int i = 0; i < right.Count; i++) {
-                        left._values[left.Count + i] = right._values[i];
-                        right._values[i] = default(NodeData<K, V>);
-                    }
+                    Array.Copy(right._values, 0, left._values, left.Count, right.Count);
+                    Array.Clear(right._values, 0, right.Count);
                 } else {
                     // Update right key to be non default in preparation for being (not in the front anymore)
                     right._children[0] = new NodeData<K, ConcurrentKTreeNode<K, V>>(rightAncestorKey, right._children[0].value);
-                    for (int i = 0; i < right.Count; i++) {
-                        left._children[left.Count + i] = new NodeData<K, ConcurrentKTreeNode<K, V>>(
-                            right._children[i].key, right._children[i].value);
-                        right._children[i] = default(NodeData<K, ConcurrentKTreeNode<K,V>>); // clear
-                    }
+                    Array.Copy(right._children, 0, left._children, left.Count, right.Count);
+                    Array.Clear(right._children, 0, right.Count);
                 }
                 // Update Counts
                 left.Count += right.Count;
@@ -1585,73 +1599,27 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             parent.assertWriterLockHeld();
             #endif
 
-            int nodeIndex = parent.indexOfNode(node);
-            int leftIndex = nodeIndex - 1;
-            int rightIndex = nodeIndex + 1;
-            var left = nodeIndex > 0 ? parent._children[leftIndex].value : null;
-            var right = nodeIndex < parent.Count - 1 ? parent._children[rightIndex].value : null;
+            int nodeIndex = parent.writeChildIndex;
+            int adjacent = parent.siblingIndex;
+            bool useRight = adjacent > nodeIndex;
+            var sibling = parent._children[adjacent].value;
+            #if ConcurrentSortedDictionary_DEBUG
+            sibling.assertWriterLockHeld();
+            #endif
 
-            try {
-                // Always write lock on nodes- this is due to the leaf iterator!
-                // To safely iterate side-to-side, all leaf nodes that are being modified need to be write locked
-                // Deadlock is guarenteed to not occur here because we hold a write-lock on the parent of this node!
-                // Or for internal nodes, there are cases where subsequent in-progress writes will have race conditions if not locked
-                if (!ReferenceEquals(null, left)) left._rwLock.EnterWriteLock();
-                if (!ReferenceEquals(null, right)) right._rwLock.EnterWriteLock();
-
-                // 3. Try to Adopt from left
-                if (!ReferenceEquals(null, left) && left.canSafelyDelete(isRoot)) {
-                    adoptLeft(in left, node, in leftIndex, in nodeIndex, parent);
-
-                    #if ConcurrentSortedDictionary_DEBUG
-                    node.assertWriterLock(version);
-                    #endif
-
-                    latch.ExitLatchChain(ref lockBuffer);
-
-                    #if ConcurrentSortedDictionary_DEBUG
-                    Test.Assert(!latch.HoldingRootLock);
-                    Test.Assert(ReferenceEquals(null, lockBuffer.peek()));
-                    #endif
-
-                    return;
-                }
-                // 4. Try to Adopt from right
-                if (!ReferenceEquals(null, right) && right.canSafelyDelete(isRoot)) {
-                    adoptRight(node, in right, in nodeIndex, in rightIndex, parent);
-
-                    #if ConcurrentSortedDictionary_DEBUG
-                    node.assertWriterLock(version);
-                    #endif
-
-                    latch.ExitLatchChain(ref lockBuffer);
-
-                    #if ConcurrentSortedDictionary_DEBUG
-                    Test.Assert(!latch.HoldingRootLock);
-                    Test.Assert(ReferenceEquals(null, lockBuffer.peek()));
-                    #endif
-
-                    return;
-                }
-                // 5a. Merge Right if possible
-                if (!ReferenceEquals(null, right)) {
-                    mergeRight(node, in right, in nodeIndex, in rightIndex, parent);
-                    if (right.isLeaf) LeafSiblingNodes.AtomicUpdateMergeNodes(in right);
-                }
-                // 5b. Otherwise Merge left
-                else {
-                    mergeLeft(in left, node, in leftIndex, in nodeIndex, parent);
-                    if (left.isLeaf) LeafSiblingNodes.AtomicUpdateMergeNodes(in left);
-                }
-
-                #if ConcurrentSortedDictionary_DEBUG
-                node.assertWriterLock(version);
-                #endif
-
-            } finally {
-                if (!ReferenceEquals(null, left)) left._rwLock.ExitWriteLock();
-                if (!ReferenceEquals(null, right)) right._rwLock.ExitWriteLock();
+            if (sibling.canSafelyDelete(false)) {
+                if (useRight) adoptRight(node, sibling, nodeIndex, adjacent, parent);
+                else adoptLeft(sibling, node, adjacent, nodeIndex, parent);
+                latch.ExitLatchChain(ref lockBuffer);
+                return;
             }
+
+            if (useRight) mergeRight(node, sibling, nodeIndex, adjacent, parent);
+            else mergeLeft(sibling, node, adjacent, nodeIndex, parent);
+            if (isLeaf) LeafSiblingNodes.AtomicUpdateMergeNodes(sibling);
+            #if ConcurrentSortedDictionary_DEBUG
+            node.assertWriterLock(version);
+            #endif
 
             // pop node
             latch.PopLatch(ref lockBuffer);
@@ -1673,12 +1641,10 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             in NodeData<K, VType>[] array
         )  {
             // shift the array left
-            if (index < this.Count) {
-                Array.Copy(array, index + 1, array, index, this.Count - index);
-            }
-            // unassign value in the array
-            array[this.Count] = default(NodeData<K, VType>);
-            this.Count--;
+            int last = this.Count - 1;
+            if (index < last) Array.Copy(array, index + 1, array, index, last - index);
+            array[last] = default;
+            this.Count = last;
         }
 
         /// <summary>
@@ -1723,7 +1689,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             //                     => otherwise is is released
 
             // Try to enter the root lock
-            if (!latch.TryEnterRootLock(getRemainingMs(options.startTime, options.timeoutMs))) {
+            if (!latch.TryEnterRootLock(options.RemainingMs)) {
                 value = default(V);
                 info.index = -1;
                 return ConcurrentTreeResult_Extended.timedOut;
@@ -1734,9 +1700,8 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             info.counter = tree._counter;
             info.node = tree._root as ConcurrentKTreeNode<K, V>;
             info.index = 0;
-            info.nextSubTreeKey = default(K);
-            info.hasNextSubTree = false;
-            int remainingMs = getRemainingMs(in options.startTime, in options.timeoutMs);
+
+            int remainingMs = options.RemainingMs;
 
             // Try enter latch on this (ie the root node)
             LatchAccessResult result = latch.TryEnterLatch(ref lockBuffer, in info.node, in remainingMs, true);
@@ -1792,16 +1757,14 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
                         info.node.searchRangeIndex(in key, in info.node._children) :
                         (options.type == SearchType.findMin ? 0 : info.node.Count - 1);
                     // get next sibling subtree
-                    if (nextIndex + 1 < info.node.Count) {
-                        info.hasNextSubTree = true;
-                        info.nextSubTreeKey = info.node._children[nextIndex + 1].key;
-                    }
+                    if (!latch.isReadAccess && !latch.assumeLeafIsSafe)
+                        info.node.writeChildIndex = nextIndex;
                     // Move to next node
                     info.node = info.node._children[nextIndex].value;
                     info.depth = depth + 1;
 
                     // Try Enter latch on next node (which will also atomically exit latch on parent)
-                    remainingMs = getRemainingMs(options.startTime, options.timeoutMs);
+                    remainingMs = options.RemainingMs;
                     result = latch.TryEnterLatch(ref lockBuffer, in info.node, in remainingMs, false);
                     if (result == LatchAccessResult.timedOut || result == LatchAccessResult.notSafeToUpdateLeaf) {
                         value = default(V);
@@ -1835,7 +1798,6 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
         /// It will instead lock subtrees as it iterates through the entire tree.
         /// </summary>
         /// <param name="tree"> tree reference </param>
-        /// <param name="subTreeDepth"> depth subtrees which get read locked. (eg 1=k values locked, 2=k^2 locked, 3=k^3 locked), etc.. </param>
         /// <param name="itemTimeoutMs">Time budget per item, including retries.</param>
         public static IEnumerable<KeyValuePair<K, V>> AllItems(
             ConcurrentSortedDictionary<Key, Value> tree,
@@ -1846,162 +1808,71 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             bool useStartInclusive = false,
             bool useStopExclusive = false
         ) {
-            bool acquiredNextNode(ConcurrentKTreeNode<K, V> node, out ConcurrentKTreeNode<K, V> next) {
-                // Now get the next node
-                next = reversed ? node.siblings.Prev : node.siblings.Next;
-                if (ReferenceEquals(null, next)) {
-                    return false;
-                }
-                // Try to acquire read lock... (dont wait at all if lock is held by writer.. just quit)
-                if (!next._rwLock.TryEnterReadLock(0)) {
-                    return true; // failed to acquire- need to retry search
-                }
-                return false; // acquired, don't need to retry search
-            }
-            bool shouldExitEarly(in KeyValuePair<K, V> inputPair, in bool reversed, in K stopExclusive, in bool useStopExclusive) {
-                // First, check that iteration does not end early if an endExclusive is used
-                return useStopExclusive && (
-                    reversed ? inputPair.Key.CompareTo(stopExclusive) <= 0 : inputPair.Key.CompareTo(stopExclusive) >= 0
-                );
-            }
-            bool shouldYieldEntry(in KeyValuePair<K, V> pair, in bool reversed, in K cmpKey, in bool useStartInclusive, in bool startedSearch) {
-                // if start inclusive is used... then we have to do an inclusive comparison for the very first item returned
-                if (!startedSearch && useStartInclusive) {
-                    return reversed ? pair.Key.CompareTo(cmpKey) <= 0 : pair.Key.CompareTo(cmpKey) >= 0;
-                // Otherwise the first item is always returned OR the comparison is used to determine to yield the item
-                } else {
-                    return !startedSearch || (reversed ? pair.Key.CompareTo(cmpKey) < 0 : pair.Key.CompareTo(cmpKey) > 0);
-                }
-            }
-
-            // Tracks the current node this iterator is processing
-            ConcurrentKTreeNode<K, V> node = null;
-            // If true, the iterator needs to restart the search from the key
-            // otherwise the iterator can get the next node from sibling references
-            bool retry = true;
-            // unused
-            V _ = default(V);
-            // Used to mark where we are in the search
-            K cmpKey = useStartInclusive ? startInclusive : default(K);
-            // If true, then we have returned at least one item from this iterator
-            bool startedSearch = false;
-            long itemStart = Environment.TickCount64;
+            if (itemTimeoutMs < -1) throw new ArgumentOutOfRangeException(nameof(itemTimeoutMs));
+            long itemStart = itemTimeoutMs > 0 ? Environment.TickCount64 : 0;
             var spin = new SpinWait();
-            // tree search meta data object
-            SearchResultInfo<K, V> subtree = default(SearchResultInfo<K, V>);
-
-            do {
-                if (retry) {
-                    // Fill out search arguments. If this is the initial search... then we will start with the min/max
-                    // otherwise we will start our search at the cmpKey marker
-                    var searchType = startedSearch || useStartInclusive ? SearchType.search : (reversed ? SearchType.findMax : SearchType.findMin);
-                    var searchOptions = new SearchOptions(itemTimeoutMs, type: searchType, startTime: itemStart);
+            K cursor = startInclusive;
+            bool yielded = false;
+            ConcurrentKTreeNode<K, V> node = null;
+            while (true) {
+                int first;
+                if (node == null) {
+                    // Initial search or retry after a busy neighbor. Seek once,
+                    // then scan contiguous slots without comparing against the last key.
+                    bool seek = yielded || useStartInclusive;
+                    var type = seek ? SearchType.search : reversed ? SearchType.findMax : SearchType.findMin;
+                    var options = new SearchOptions(itemTimeoutMs, type: type, startTime: itemStart);
                     var latch = new Latch<K, V>(LatchAccessType.read, tree._rootLock, retainReaderLock: true);
-                    var readLockBuffer = new LockBuffer2<K, V>();
-
-                    // Recurse to leaf- get the node at the cmpKey (or min/max on initial search)
-                    var searchResult = TryGetValue(cmpKey, out _, ref subtree,
-                        ref latch, ref readLockBuffer, in tree, searchOptions);
-                    if (searchResult == ConcurrentTreeResult_Extended.timedOut) {
-                        throw new TimeoutException();
-                    } else if (searchResult == ConcurrentTreeResult_Extended.notSafeToUpdateLeaf) {
-                        throw new Exception("Bad Tree State, unexpected search result");
-                    }
-                    node = subtree.node;
-
-                    #if ConcurrentSortedDictionary_DEBUG
-                    int version = subtree.node.assertLatchLock(ref latch, beginRead: true);
-                    #endif
-
-                    try {
-                        // Set the iterators based on the iterator direction
-                        int start, end, increment;
-                        if (reversed) { start = node.Count - 1; end = -1; increment = -1; }
-                        else { start = 0; end = node.Count; increment = 1; }
-
-                        // iterator the the K items in the node- and return them if they come after the cmpKey
-                        for (int i = start; (!reversed && i < end) || (reversed && i > end); i += increment) {
-                            var pair = new KeyValuePair<K, V>(node._values[i].key, node._values[i].value);
-                            // First, check that iteration does not end early if an endExclusive is used
-                            bool shouldEndEarly = shouldExitEarly(
-                                in pair, in reversed, in stopExclusive, in useStopExclusive
-                            );
-                            if (shouldEndEarly) {
-                                yield break;
-                            }
-                            // Now, we decide if the item should be returned based on the cmpKey
-                            bool shouldYieldItem = shouldYieldEntry(
-                                in pair, in reversed, in cmpKey, in useStartInclusive, in startedSearch
-                            );
-                            if (shouldYieldItem) {
-                                yield return pair;
-                                itemStart = Environment.TickCount64;
-                                spin.Reset();
-                                startedSearch = true;
-                                cmpKey = pair.Key;
-                            }
-                        }
-                        // attempt to get the next node to iterate on
-                        retry = acquiredNextNode(node, out node);
-                    } finally {
-
-                        #if ConcurrentSortedDictionary_DEBUG
-                        subtree.node.assertLatchLock(ref latch, version);
-                        #endif
-
-                        // Release Latch on subtree
-                        latch.ExitLatchChain(ref readLockBuffer);
-                    }
-                // Otherwise.. just try getting next from sibling...
+                    var buffer = new LockBuffer2<K, V>();
+                    SearchResultInfo<K, V> info = default;
+                    var result = TryGetValue(cursor, out _, ref info, ref latch, ref buffer, tree, options);
+                    if (result == ConcurrentTreeResult_Extended.timedOut) throw new TimeoutException();
+                    // The retained leaf is the only remaining lock. Both paths release it below.
+                    node = info.node;
+                    if (!seek) first = reversed ? node.Count - 1 : 0;
+                    else if (info.index < 0) first = info.insertionIndex - (reversed ? 1 : 0);
+                    else first = info.index + (yielded ? (reversed ? -1 : 1) : 0);
                 } else {
-                    var prev = node;
-                    try {
-                        int start, end, increment;
-                        if (reversed) { start = node.Count - 1; end = -1; increment = -1; }
-                        else { start = 0; end = node.Count; increment = 1; }
-
-                        #if ConcurrentSortedDictionary_DEBUG
-                        int version = node.assertReadLock(beginRead: true);
-                        #endif
-
-                        for (int i = start; (!reversed && i < end) || (reversed && i > end); i += increment) {
-                            var pair = new KeyValuePair<K, V>(node._values[i].key, node._values[i].value);
-                            // First, check that iteration does not end early if an endExclusive is used
-                            bool shouldEndEarly = shouldExitEarly(
-                                in pair, in reversed, in stopExclusive, in useStopExclusive
-                            );
-                            if (shouldEndEarly) {
-                                yield break;
-                            }
-                            // Now, we decide if the item should be returned based on the cmpKey
-                            bool shouldYieldItem = shouldYieldEntry(
-                                in pair, in reversed, in cmpKey, in useStartInclusive, in startedSearch
-                            );
-                            if (shouldYieldItem) {
-                                yield return pair;
-                                itemStart = Environment.TickCount64;
-                                spin.Reset();
-                                startedSearch = true;
-                                cmpKey = pair.Key;
-                            }
-                        }
-
-                        #if ConcurrentSortedDictionary_DEBUG
-                        node.assertReadLock(version);
-                        #endif
-
-                        retry = acquiredNextNode(node, out node);
-                    } finally {
-                        prev._rwLock.ExitReadLock();
-                    }
+                    first = reversed ? node.Count - 1 : 0;
                 }
-                // Retry only after releasing the current leaf. Do not reset the
-                // deadline until the caller asks for the next item.
-                if (retry) {
+
+                var current = node;
+                try {
+                    #if ConcurrentSortedDictionary_DEBUG
+                    int version = current.assertReadLock(beginRead: true);
+                    #endif
+                    for (int i = first; (uint)i < (uint)current.Count; i += reversed ? -1 : 1) {
+                        var entry = current._values[i];
+                        if (useStopExclusive) {
+                            int cmp = entry.key.CompareTo(stopExclusive);
+                            if (reversed ? cmp <= 0 : cmp >= 0) yield break;
+                        }
+                        cursor = entry.key;
+                        yielded = true;
+                        yield return new KeyValuePair<K, V>(entry.key, entry.value);
+                        if (itemTimeoutMs > 0) itemStart = Environment.TickCount64;
+                        spin.Reset();
+                    }
+                    #if ConcurrentSortedDictionary_DEBUG
+                    current.assertReadLock(version);
+                    #endif
+                    node = reversed ? current.siblings.Prev : current.siblings.Next;
+                    if (node == null) yield break;
+                    if (!node._rwLock.TryEnterReadLock(0)) {
+                        node = null;
+                    } else if (!ReferenceEquals(node, reversed ? current.siblings.Prev : current.siblings.Next)) {
+                        // An adjacent split or merge changed the link before the lock was acquired.
+                        node._rwLock.ExitReadLock();
+                        node = null;
+                    }
+                } finally {
+                    current._rwLock.ExitReadLock();
+                }
+                if (node == null) {
                     if (getRemainingMs(itemStart, itemTimeoutMs) == 0) throw new TimeoutException();
                     spin.SpinOnce();
                 }
-            } while (node != null);
+            }
         }
         
         private bool canSafelyInsert() {
@@ -2075,8 +1946,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             }
 
             public static void AtomicUpdateSplitNodes(in ConcurrentKTreeNode<K, V> node, in ConcurrentKTreeNode<K, V> splitNode) {
-                ConcurrentKTreeNode<K, V> next;
-                AcquireSplitMultiLock(in node, in splitNode, out next);
+                var next = node.siblings.next;
 
                 #if ConcurrentSortedDictionary_DEBUG
                 int v1, v2, v3;
@@ -2100,8 +1970,8 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
             }
 
             public static void AtomicUpdateMergeNodes(in ConcurrentKTreeNode<K, V> deleteNode) {
-                ConcurrentKTreeNode<K, V> prevNode, nextNode;
-                AcquireMergeMultiLock(in deleteNode, out prevNode, out nextNode);
+                var prevNode = deleteNode.siblings.prev;
+                var nextNode = deleteNode.siblings.next;
 
                 #if ConcurrentSortedDictionary_DEBUG
                 int v1, v2, v3;
@@ -2121,84 +1991,23 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
                 ReleaseMultiLock(in prevNode, in deleteNode, in nextNode);
             }
 
-            static void AcquireSplitMultiLock(
-                in ConcurrentKTreeNode<K, V> node,
-                in ConcurrentKTreeNode<K, V> splitNode,
-                out ConcurrentKTreeNode<K, V> next
-            ) {
-                // Spin forever until acquired...
-                // The critical section for this lock is expected to only be assigning
-                // referenes in the siblings struct (very brief critical section)
-                // The lock is only acquired if all three are acquired simultaneously, otherwise
-                // try again
-                int spinCount = 0;
+            // A split locks the new node, a merge locks the previous one.
+            // The anchor protects both links until AtomicUpdate releases the set.
+            public static bool TryLockLinks(ConcurrentKTreeNode<K, V> anchor,
+                ConcurrentKTreeNode<K, V> split, in SearchOptions options) {
+                var spin = new SpinWait();
                 while (true) {
-
-                    // Spin backoff...
-                    if (spinCount > 1000000) {
-                        // This should rarely (if ever) occur naturally as the entire critical section is just a couple of assignments
-                        // Its here to act as a form of backoff... 
-                        Thread.Sleep(1);
-                    } else if (spinCount > 0) {
-                        while (spinCount < spinCount + 1000) spinCount++; // spin 1000
+                    if (TryAcquire(ref anchor.siblings)) {
+                        var second = split ?? anchor.siblings.prev;
+                        if (second == null || TryAcquire(ref second.siblings)) {
+                            var next = anchor.siblings.next;
+                            if (next == null || TryAcquire(ref next.siblings)) return true;
+                            if (second != null) Release(ref second.siblings);
+                        }
+                        Release(ref anchor.siblings);
                     }
-                    spinCount++;
-
-                    if (!TryAcquire(ref node.siblings)) {
-                        continue;
-                    }
-                    if (!TryAcquire(ref splitNode.siblings)) {
-                        Release(ref node.siblings);
-                        continue;
-                    }
-                    next = node.siblings.next;
-                    if (!ReferenceEquals(null, next) && !TryAcquire(ref next.siblings)) {
-                        Release(ref node.siblings);
-                        Release(ref splitNode.siblings);
-                        continue;
-                    }
-                    // Acquired all, so just return
-                    return;
-                }
-            }
-
-            static void AcquireMergeMultiLock(
-                in ConcurrentKTreeNode<K, V> deleteNode,
-                out ConcurrentKTreeNode<K, V> prevNode,
-                out ConcurrentKTreeNode<K, V> nextNode
-            ) {
-                // Spin forever until acquired...
-                // The critical section for this lock is expected to only be assigning
-                // referenes in the siblings struct (very brief critical section)
-                // The lock is only acquired if all three are acquired simultaneously, otherwise
-                // try again
-                int spinCount = 0;
-                while (true) {
-
-                    // Spin backoff...
-                    if (spinCount > 1000000) {
-                        Thread.Sleep(1); // This should rarely (if ever) occur as the entire critical section is just a couple of assignments
-                    } else if (spinCount > 0) {
-                        while (spinCount < spinCount + 1000) spinCount++; // spin 1000
-                    }
-                    spinCount++;
-
-                    if (!TryAcquire(ref deleteNode.siblings)) {
-                        continue;
-                    }
-                    prevNode = deleteNode.siblings.prev;
-                    if (!ReferenceEquals(null, prevNode) && !TryAcquire(ref prevNode.siblings)) {
-                        Release(ref deleteNode.siblings);
-                        continue;
-                    }
-                    nextNode = deleteNode.siblings.next;
-                    if (!ReferenceEquals(null, nextNode) && !TryAcquire(ref nextNode.siblings)) {
-                        Release(ref deleteNode.siblings);
-                        Release(ref prevNode.siblings);
-                        continue;
-                    }
-                    // Acquired all, so just return
-                    return;
+                    if (options.RemainingMs == 0) return false;
+                    spin.SpinOnce();
                 }
             }
 
@@ -2218,7 +2027,7 @@ public partial class ConcurrentSortedDictionary<Key, Value> : IEnumerable<KeyVal
     }
 
     private static int getRemainingMs(in long startTime, in int timeoutMs) {
-        return timeoutMs < 0 ? -1 : (int)Math.Max(0L, timeoutMs - (Environment.TickCount64 - startTime));
+        return timeoutMs <= 0 ? timeoutMs : (int)Math.Max(0L, timeoutMs - (Environment.TickCount64 - startTime));
     }
 }
 

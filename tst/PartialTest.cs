@@ -9,6 +9,11 @@ namespace System.Collections.Concurrent.Extended;
 
 public partial class ConcurrentSortedDictionary<Key, Value> where Key: IComparable<Key> {
 
+    #if ConcurrentSortedDictionary_DEBUG
+    internal void WithSecondLinkBusy(Action action) => _root.WithSecondLinkBusy(action);
+    internal void WithSecondChildBusy(Action action) => _root.WithSecondChildBusy(action);
+    #endif
+
     internal ReaderWriterLockSlim RootLockForTest => _rootLock;
 
     public static void LockTest(int ms = 60000) {
@@ -176,6 +181,17 @@ public partial class ConcurrentSortedDictionary<Key, Value> where Key: IComparab
             }
         }
 
+        private bool removed;
+        public void WithSecondLinkBusy(Action action) =>
+            LeafSiblingNodes.WithMutex(_children[1].value, action);
+
+        public void WithSecondChildBusy(Action action) {
+            var child = _children[1].value;
+            child._rwLock.EnterReadLock();
+            try { action(); }
+            finally { child._rwLock.ExitReadLock(); }
+        }
+
         private partial struct LeafSiblingNodes {
 
             public static void LockTest(int ms = 60000) {
@@ -193,75 +209,47 @@ public partial class ConcurrentSortedDictionary<Key, Value> where Key: IComparab
                         next = newNode;
                     }
                 }
-                Console.WriteLine("Starting " + ms + "ms lock test");
-                var threads = new List<Thread>();
-                for (int i = 0; i < nThreads; i++) {
-                    var t = new Thread(() => {
-
-                        var start = DateTimeOffset.Now.ToUnixTimeMilliseconds();
-                        long timeOfLastPing = 0;
-                        var r = new Random();
-                        while (true) {
-                            // Try add...
-                            {
-                                // get random index
-                                var index = r.Next() % listLength + 1;
-                                var i = 1;
-                                var node = init_node.siblings.next;
-                                while (node != null) {
-                                    if (i >= index) break;
-                                    node = node.siblings.next;
-                                    i++;
-                                }
-                                if (node == null) continue;
-
-                                // Try adding a new node
-                                var newNode = new ConcurrentKTreeNode<K, V>(3, true);
-                                AtomicUpdateSplitNodes(in node, in newNode);
+                // A live tree holds the leaf write latch during a link update.
+                // Model that ownership here too: a worker may have selected a
+                // node that another worker has since removed.
+                var workers = Enumerable.Range(0, nThreads).Select(seed => Task.Factory.StartNew(() => {
+                    var random = new Random(seed);
+                    long start = Environment.TickCount64;
+                    while (Environment.TickCount64 - start < ms) {
+                        bool insert = random.Next(2) == 0;
+                        int index = random.Next(insert ? 1 : minLength, listLength + 1);
+                        var node = init_node;
+                        while (index-- > 0 && node != null) node = node.siblings.next;
+                        if (node == null || !node._rwLock.TryEnterWriteLock(0)) continue;
+                        try {
+                            if (node.removed) continue;
+                            var added = insert ? new ConcurrentKTreeNode<K, V>(3, true) : null;
+                            Test.Assert(TryLockLinks(node, added, new SearchOptions(5000)));
+                            if (insert) AtomicUpdateSplitNodes(node, added);
+                            else {
+                                node.removed = true;
+                                AtomicUpdateMergeNodes(node);
                             }
-
-                            // Try deleting an existing node
-                            {
-                                var deleted = true;
-                                while (deleted) {
-                                    // get random index                                        
-                                    var index = r.Next() % listLength + minLength;
-                                    var i = 1;
-                                    var node = init_node.siblings.next;
-                                    while (node != null) {
-                                        if (i >= index) break;
-                                        node = node.siblings.next;
-                                        i++;
-                                    }
-                                    if (node != null) {
-                                        // Try removing node
-                                        AtomicUpdateMergeNodes(in node);
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-
-                            var elaspsed = DateTimeOffset.Now.ToUnixTimeMilliseconds() - start;
-                            if (elaspsed > ms) {
-                                break;
-                            }
-                            if (DateTimeOffset.Now.ToUnixTimeMilliseconds() - timeOfLastPing > 1000) {
-                                Console.WriteLine(".");
-                                timeOfLastPing = DateTimeOffset.Now.ToUnixTimeMilliseconds();
-                                var count = 0;
-                                var next = init_node;
-                                while (next != null) { next = next.siblings.next; count++; }
-                                Test.Assert(count >= minLength);
-                            }
+                        } finally {
+                            node._rwLock.ExitWriteLock();
                         }
-                    });
-                    t.Start();
-                    threads.Add(t);
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+                Test.Assert(Task.WaitAll(workers, ms + 15000));
+                var visited = new HashSet<ConcurrentKTreeNode<K, V>>();
+                ConcurrentKTreeNode<K, V> prev = null;
+                for (var node = init_node; node != null; node = node.siblings.next) {
+                    Test.Assert(visited.Add(node) && !node.removed);
+                    Test.Assert(node.siblings.prev == prev && node.siblings._mutex == 0);
+                    prev = node;
                 }
+                Test.Assert(visited.Count >= minLength);
+            }
 
-                foreach (var t in threads)
-                    t.Join();
+            public static void WithMutex(ConcurrentKTreeNode<K, V> node, Action action) {
+                Test.Assert(TryAcquire(ref node.siblings));
+                try { action(); }
+                finally { Release(ref node.siblings); }
             }
 
             private static void AssertMutexHeld(ref LeafSiblingNodes nodes) {

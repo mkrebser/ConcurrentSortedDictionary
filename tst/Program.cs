@@ -11,6 +11,7 @@ Console.WriteLine("Starting...");
 
 
 RegressionTest.run();
+HistoryTest.run();
 new BPlusTreeCorrectnessTest().run();
 new ConcurrencyTest().run();
 new PerfTest().run();
